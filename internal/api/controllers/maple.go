@@ -344,39 +344,29 @@ func (MapleController) POSTRename(c *gin.Context) {
 		c.AbortWithError(http.StatusBadRequest, err)
 		return
 	}
-	var err error
-	var rows *sql.Rows
-	rows, err = db.DB.Query("SELECT maple_character_name FROM characters WHERE maple_character_name = $1", body.NewName)
-	if err != nil || rows.Next() {
+	var duplicate bool
+	err := db.DB.QueryRow("SELECT EXISTS (SELECT 1 FROM characters WHERE maple_character_name = $1)", body.NewName).Scan(&duplicate)
+	if err != nil || duplicate {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
 			"error": "Duplicate name found...",
 		})
 		return
 	}
-	rows.Close()
-
-	charData, err := helpers.FetchCharacterData(body.NewName, apiredis.OPTIONAL_CONF_MAPLE_REGION.GetWithDefault(apiredis.RedisDB, "na"))
-	if err != nil && !body.BypassNameCheck {
-		c.AbortWithStatusJSON(http.StatusFailedDependency, gin.H{
-			"error": err.Error(),
-		})
-		return
-	}
-
-	if charData == nil && !body.BypassNameCheck {
-		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
-			"error": "Character not found on official rankings",
-		})
-		return
-	}
-
-	if body.BypassNameCheck {
-		charData = &data.PlayerRank{
-			CharacterName: body.NewName,
+	newName := body.NewName
+	if !body.BypassNameCheck {
+		charData, err := helpers.FetchCharacterData(body.NewName, apiredis.OPTIONAL_CONF_MAPLE_REGION.GetWithDefault(apiredis.RedisDB, "na"))
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusFailedDependency, gin.H{"error": err.Error()})
+			return
 		}
+		if charData == nil {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "Character not found on official rankings"})
+			return
+		}
+		newName = charData.CharacterName
 	}
 
-	_, err = db.DB.Exec("UPDATE characters SET maple_character_name = $1 WHERE id = $2", charData.CharacterName, body.CharacterID)
+	conflict, err := renameTrackedCharacter(c.Request.Context(), db.DB, body.CharacterID, newName)
 	if err != nil {
 		log.Println("DB ERROR POSTRename", err)
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
@@ -384,5 +374,50 @@ func (MapleController) POSTRename(c *gin.Context) {
 		})
 		return
 	}
+	if conflict != "" {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"error": fmt.Sprintf("The new name conflicts with secondary character %q.", conflict),
+		})
+		return
+	}
 	c.AbortWithStatusJSON(http.StatusOK, gin.H{})
+}
+
+func renameTrackedCharacter(ctx context.Context, database *sql.DB, characterID int, newName string) (conflict string, err error) {
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	// Adding a secondary takes a SHARE lock on characters before validating its name.
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE characters IN ROW EXCLUSIVE MODE`); err != nil {
+		return "", err
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT maple_character_name, lower(maple_character_name) = lower($1), character_id = $2
+		FROM secondary_characters`, newName, characterID)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	ocrName := cmdhelpers.NormalizeGPQName(newName)
+	for rows.Next() {
+		var name string
+		var sameName, sameParent bool
+		if err := rows.Scan(&name, &sameName, &sameParent); err != nil {
+			return "", err
+		}
+		if sameName || (!sameParent && cmdhelpers.NormalizeGPQName(name) == ocrName) {
+			return name, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE characters SET maple_character_name = $1 WHERE id = $2`, newName, characterID); err != nil {
+		return "", err
+	}
+	return "", tx.Commit()
 }

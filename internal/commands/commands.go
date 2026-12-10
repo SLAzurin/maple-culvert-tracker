@@ -238,6 +238,14 @@ var Commands = []*discordgo.ApplicationCommand{
 		},
 	},
 	{
+		Name:        "swap-secondary-character",
+		Description: "Swap a tracked character's main name with one of its linked secondary names",
+		Options: []*discordgo.ApplicationCommandOption{
+			{Required: true, Type: discordgo.ApplicationCommandOptionString, Name: "character-name", Description: "Current tracked character name", MaxLength: 255},
+			{Required: true, Type: discordgo.ApplicationCommandOptionString, Name: "secondary-character-name", Description: "Linked secondary character to make the main", MaxLength: 255},
+		},
+	},
+	{
 		Name:        "list-secondary-characters",
 		Description: "Export secondary characters for the active guild roster",
 	},

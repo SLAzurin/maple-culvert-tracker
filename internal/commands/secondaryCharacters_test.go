@@ -22,6 +22,7 @@ func TestSecondaryCharacterCommandRegistration(t *testing.T) {
 	for name, options := range map[string][]string{
 		"add-secondary-character":    {"character-name", "secondary-character-name", "skip-name-check"},
 		"remove-secondary-character": {"secondary-character-name"},
+		"swap-secondary-character":   {"character-name", "secondary-character-name"},
 		"list-secondary-characters":  nil,
 	} {
 		command := commands[name]
@@ -47,7 +48,8 @@ func TestSecondaryCharacterCommandRegistration(t *testing.T) {
 	}
 }
 
-func TestSecondaryCharacterDatabase(t *testing.T) {
+func openSecondaryCharacterTestDB(t *testing.T) *sql.DB {
+	t.Helper()
 	dsn := os.Getenv("SECONDARY_CHARACTERS_TEST_DSN")
 	if dsn == "" {
 		t.Skip("set SECONDARY_CHARACTERS_TEST_DSN to run against a disposable PostgreSQL database")
@@ -58,29 +60,36 @@ func TestSecondaryCharacterDatabase(t *testing.T) {
 	}
 	t.Cleanup(func() { database.Close() })
 	database.SetMaxOpenConns(1) // keep search_path on a single connection
-	exec := func(query string) {
-		t.Helper()
-		if _, err := database.Exec(query); err != nil {
-			t.Fatal(err)
-		}
-	}
 	schema := pq.QuoteIdentifier(fmt.Sprintf("secondary_characters_test_%d", time.Now().UnixNano()))
-	exec("CREATE SCHEMA " + schema)
-	t.Cleanup(func() { exec("DROP SCHEMA " + schema + " CASCADE") })
-	exec("SET search_path TO " + schema)
-	migrate := func(file string) {
-		t.Helper()
-		contents, err := os.ReadFile("../../db_migrations/" + file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		exec(string(contents))
-	}
-	migrate("1_createdb.up.sql")
-	exec(`INSERT INTO characters (id, maple_character_name, discord_user_id) VALUES
+	execSecondaryTestSQL(t, database, "CREATE SCHEMA "+schema)
+	t.Cleanup(func() { execSecondaryTestSQL(t, database, "DROP SCHEMA "+schema+" CASCADE") })
+	execSecondaryTestSQL(t, database, "SET search_path TO "+schema)
+	applySecondaryTestMigration(t, database, "1_createdb.up.sql")
+	execSecondaryTestSQL(t, database, `INSERT INTO characters (id, maple_character_name, discord_user_id) VALUES
 		(1, 'MainChar', '10'), (2, 'Inactive', '20'), (3, 'NoSecondaries', '30')`)
-	exec(`INSERT INTO character_culvert_scores (character_id, culvert_date, score) VALUES (1, '2026-11-04', 12345)`)
-	migrate("4_secondary_characters.up.sql")
+	execSecondaryTestSQL(t, database, `INSERT INTO character_culvert_scores (character_id, culvert_date, score) VALUES (1, '2026-11-04', 12345)`)
+	applySecondaryTestMigration(t, database, "4_secondary_characters.up.sql")
+	return database
+}
+
+func execSecondaryTestSQL(t *testing.T, database *sql.DB, query string) {
+	t.Helper()
+	if _, err := database.Exec(query); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func applySecondaryTestMigration(t *testing.T, database *sql.DB, file string) {
+	t.Helper()
+	contents, err := os.ReadFile("../../db_migrations/" + file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSecondaryTestSQL(t, database, string(contents))
+}
+
+func TestSecondaryCharacterDatabase(t *testing.T) {
+	database := openSecondaryCharacterTestDB(t)
 
 	for _, tc := range []struct{ parent, secondary, want string }{
 		{"mainchar", "ZetaAlt", `Linked "ZetaAlt" to "MainChar".`},
@@ -112,7 +121,7 @@ func TestSecondaryCharacterDatabase(t *testing.T) {
 	if msg, err := removeSecondaryMapping(database, "zQ9J8kX7Y6W5"); err != nil || !strings.Contains(msg, "was not found") {
 		t.Fatalf("unranked name was stored: (%q, %v)", msg, err)
 	}
-	exec(`UPDATE characters SET maple_character_name = 'RenamedMain' WHERE id = 1`)
+	execSecondaryTestSQL(t, database, `UPDATE characters SET maple_character_name = 'RenamedMain' WHERE id = 1`)
 	active := []model.Characters{{ID: 1, MapleCharacterName: "RenamedMain"}, {ID: 3, MapleCharacterName: "NoSecondaries"}}
 	secondaries, err := loadActiveSecondaries(database, active)
 	if err != nil {
@@ -130,12 +139,12 @@ func TestSecondaryCharacterDatabase(t *testing.T) {
 	if msg, err := removeSecondaryMapping(database, "zetaalt"); err != nil || !strings.Contains(msg, "was not found") {
 		t.Fatalf("second remove returned (%q, %v)", msg, err)
 	}
-	exec(`DELETE FROM characters WHERE id = 2`)
+	execSecondaryTestSQL(t, database, `DELETE FROM characters WHERE id = 2`)
 	var count int
 	if err := database.QueryRow(`SELECT count(*) FROM secondary_characters WHERE character_id = 2`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("deleted parent still has %d aliases, error %v", count, err)
 	}
-	migrate("4_secondary_characters.down.sql")
+	applySecondaryTestMigration(t, database, "4_secondary_characters.down.sql")
 	var tableExists bool
 	if err := database.QueryRow(`SELECT to_regclass('secondary_characters') IS NOT NULL`).Scan(&tableExists); err != nil || tableExists {
 		t.Fatalf("secondary table exists after rollback: %v, error %v", tableExists, err)
@@ -143,5 +152,55 @@ func TestSecondaryCharacterDatabase(t *testing.T) {
 	var score int
 	if err := database.QueryRow(`SELECT score FROM character_culvert_scores WHERE character_id = 1`).Scan(&score); err != nil || score != 12345 {
 		t.Fatalf("existing score after rollback = %d, error %v", score, err)
+	}
+}
+
+func TestSwapSecondaryCharacterDatabase(t *testing.T) {
+	database := openSecondaryCharacterTestDB(t)
+	execSecondaryTestSQL(t, database, `INSERT INTO secondary_characters VALUES
+		(1, 'AlphaAlt'), (1, 'ZetaAlt'), (2, 'OtherAlt')`)
+
+	for _, tc := range []struct{ parent, secondary, want string }{
+		{"MainChar", "OtherAlt", "is not linked"},
+		{"MainChar", "Missing", "is not linked"},
+	} {
+		if msg, err := swapSecondaryMapping(database, tc.parent, tc.secondary); err != nil || !strings.Contains(msg, tc.want) {
+			t.Fatalf("swap %q with %q got (%q, %v), want %q", tc.parent, tc.secondary, msg, err, tc.want)
+		}
+	}
+
+	// A legacy main name that looks like the old main would become ambiguous
+	// in OCR once the old main became a secondary.
+	execSecondaryTestSQL(t, database, `UPDATE characters SET maple_character_name = 'MalnChar' WHERE id = 3`)
+	if msg, err := swapSecondaryMapping(database, "MainChar", "AlphaAlt"); err != nil || !strings.Contains(msg, `conflict with character "MalnChar"`) {
+		t.Fatalf("conflicting swap returned (%q, %v)", msg, err)
+	}
+	// Force the second write to fail and verify that the first write rolls back.
+	execSecondaryTestSQL(t, database, `UPDATE characters SET maple_character_name = 'NoSecondaries' WHERE id = 3;
+		ALTER TABLE secondary_characters ADD CONSTRAINT test_swap_failure CHECK (maple_character_name <> 'MainChar')`)
+	if _, err := swapSecondaryMapping(database, "MainChar", "AlphaAlt"); err == nil {
+		t.Fatal("swap succeeded despite the secondary update constraint")
+	}
+	execSecondaryTestSQL(t, database, `ALTER TABLE secondary_characters DROP CONSTRAINT test_swap_failure`)
+
+	wantMessage := `"AlphaAlt" is now the tracked character. "MainChar" is now linked as a secondary.`
+	if msg, err := swapSecondaryMapping(database, "mainchar", "alphaalt"); err != nil || msg != wantMessage {
+		t.Fatalf("swap returned (%q, %v), want %q", msg, err, wantMessage)
+	}
+	var main, discordUserID string
+	var score int
+	err := database.QueryRow(`SELECT c.maple_character_name, c.discord_user_id, s.score
+		FROM characters AS c JOIN character_culvert_scores AS s ON s.character_id = c.id
+		WHERE c.id = 1`).Scan(&main, &discordUserID, &score)
+	if err != nil || main != "AlphaAlt" || discordUserID != "10" || score != 12345 {
+		t.Fatalf("tracked character after swap = (%q, %q, %d), error %v", main, discordUserID, score, err)
+	}
+	active := []model.Characters{{ID: 1, MapleCharacterName: main}, {ID: 2, MapleCharacterName: "Inactive"}}
+	secondaries, err := loadActiveSecondaries(database, active)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := json.Marshal(secondaries); err != nil || string(got) != `{"AlphaAlt":["MainChar","ZetaAlt"],"Inactive":["OtherAlt"]}` {
+		t.Fatalf("secondaries after swap = %s, error %v", got, err)
 	}
 }
