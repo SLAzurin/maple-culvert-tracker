@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -22,7 +23,7 @@ type MapleController struct{}
 
 type postRenameBody struct {
 	NewName         string `json:"new_name"`
-	CharacterID     int    `json:"character_id"`
+	CharacterID     int64  `json:"character_id"`
 	BypassNameCheck bool   `json:"bypass_name_check"`
 }
 
@@ -344,45 +345,20 @@ func (MapleController) POSTRename(c *gin.Context) {
 		c.AbortWithError(http.StatusBadRequest, err)
 		return
 	}
-	var err error
-	var rows *sql.Rows
-	rows, err = db.DB.Query("SELECT maple_character_name FROM characters WHERE maple_character_name = $1", body.NewName)
-	if err != nil || rows.Next() {
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
-			"error": "Duplicate name found...",
-		})
-		return
-	}
-	rows.Close()
-
-	charData, err := helpers.FetchCharacterData(body.NewName, apiredis.OPTIONAL_CONF_MAPLE_REGION.GetWithDefault(apiredis.RedisDB, "na"))
-	if err != nil && !body.BypassNameCheck {
-		c.AbortWithStatusJSON(http.StatusFailedDependency, gin.H{
-			"error": err.Error(),
-		})
-		return
-	}
-
-	if charData == nil && !body.BypassNameCheck {
-		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
-			"error": "Character not found on official rankings",
-		})
-		return
-	}
-
-	if body.BypassNameCheck {
-		charData = &data.PlayerRank{
-			CharacterName: body.NewName,
-		}
-	}
-
-	_, err = db.DB.Exec("UPDATE characters SET maple_character_name = $1 WHERE id = $2", charData.CharacterName, body.CharacterID)
-	if err != nil {
+	_, err := helpers.RenameCharacter(c.Request.Context(), db.DB, body.CharacterID, "", body.NewName, body.BypassNameCheck)
+	switch {
+	case err == nil:
+		c.AbortWithStatusJSON(http.StatusOK, gin.H{})
+	case errors.Is(err, helpers.ErrRenameDuplicateName):
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	case errors.Is(err, helpers.ErrRenameRankings):
+		c.AbortWithStatusJSON(http.StatusFailedDependency, gin.H{"error": err.Error()})
+	case errors.Is(err, helpers.ErrRenameCharacterNotFound):
+		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, helpers.ErrRenameSecondaryConflict):
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": err.Error()})
+	default:
 		log.Println("DB ERROR POSTRename", err)
-		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
-			"error": "DB failed.",
-		})
-		return
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "DB failed."})
 	}
-	c.AbortWithStatusJSON(http.StatusOK, gin.H{})
 }

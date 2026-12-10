@@ -18,49 +18,50 @@ import (
 	"github.com/slazurin/maple-culvert-tracker/internal/db"
 )
 
-func editSecondaryCharacter(add bool) func(*discordgo.Session, *discordgo.InteractionCreate) {
-	return func(s *discordgo.Session, i *discordgo.InteractionCreate) {
-		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-			Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
-		}); err != nil {
-			log.Println("editSecondaryCharacter: failed to acknowledge interaction:", err)
-			return
-		}
-
-		var parent, secondary string
-		var skipNameCheck bool
-		for _, option := range i.ApplicationCommandData().Options {
-			switch option.Name {
-			case "character-name":
-				parent = strings.TrimSpace(option.StringValue())
-			case "secondary-character-name":
-				secondary = strings.TrimSpace(option.StringValue())
-			case "skip-name-check":
-				skipNameCheck = option.BoolValue()
-			}
-		}
-		var message string
-		var err error
-		switch {
-		case secondary == "" || (add && parent == ""):
-			message = "Enter a name for each required character."
-		case add && skipNameCheck:
-			message, err = addSecondaryMapping(db.DB, parent, secondary)
-		case add:
-			region := apiredis.OPTIONAL_CONF_MAPLE_REGION.GetWithDefault(apiredis.RedisDB, "na")
-			message, err = addRankedSecondaryMapping(db.DB, parent, secondary, region)
-		default:
-			message, err = removeSecondaryMapping(db.DB, secondary)
-		}
-		if err != nil {
-			log.Println("editSecondaryCharacter:", err)
-			message = "Could not update secondary characters. Please try again later."
-		}
-		s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{
-			Content:         &message,
-			AllowedMentions: &discordgo.MessageAllowedMentions{},
-		})
+func editSecondaryCharacter(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+	}); err != nil {
+		log.Println("editSecondaryCharacter: failed to acknowledge interaction:", err)
+		return
 	}
+
+	var parent, secondary string
+	var skipNameCheck bool
+	command := i.ApplicationCommandData()
+	for _, option := range command.Options {
+		switch option.Name {
+		case "character-name":
+			parent = strings.TrimSpace(option.StringValue())
+		case "secondary-character-name":
+			secondary = strings.TrimSpace(option.StringValue())
+		case "skip-name-check":
+			skipNameCheck = option.BoolValue()
+		}
+	}
+	var message string
+	var err error
+	switch {
+	case secondary == "" || (command.Name != "remove-secondary-character" && parent == ""):
+		message = "Enter a name for each required character."
+	case command.Name == "swap-secondary-character":
+		message, err = swapSecondaryMapping(db.DB, parent, secondary)
+	case command.Name == "add-secondary-character" && skipNameCheck:
+		message, err = addSecondaryMapping(db.DB, parent, secondary)
+	case command.Name == "add-secondary-character":
+		region := apiredis.OPTIONAL_CONF_MAPLE_REGION.GetWithDefault(apiredis.RedisDB, "na")
+		message, err = addRankedSecondaryMapping(db.DB, parent, secondary, region)
+	default:
+		message, err = removeSecondaryMapping(db.DB, secondary)
+	}
+	if err != nil {
+		log.Println("editSecondaryCharacter:", err)
+		message = "Could not update secondary characters. Please try again later."
+	}
+	s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{
+		Content:         &message,
+		AllowedMentions: &discordgo.MessageAllowedMentions{},
+	})
 }
 
 func addRankedSecondaryMapping(database *sql.DB, parentName, secondaryName, region string) (string, error) {
@@ -163,6 +164,75 @@ func removeSecondaryMapping(database *sql.DB, secondaryName string) (string, err
 		return "", err
 	}
 	return fmt.Sprintf("Removed %q from %q.", secondary, parent), nil
+}
+
+func swapSecondaryMapping(database *sql.DB, parentName, secondaryName string) (string, error) {
+	tx, err := database.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	// Keep both rosters stable from validation through the swap. Take locks in
+	// the same order as addSecondaryMapping to serialize with other name edits.
+	if _, err := tx.Exec(`LOCK TABLE characters, secondary_characters IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return "", err
+	}
+
+	var characterID int64
+	var main, secondary string
+	err = tx.QueryRow(`
+		SELECT c.id, c.maple_character_name, s.maple_character_name
+		FROM characters AS c JOIN secondary_characters AS s ON s.character_id = c.id
+		WHERE lower(c.maple_character_name) = lower($1) AND lower(s.maple_character_name) = lower($2)`,
+		parentName, secondaryName).Scan(&characterID, &main, &secondary)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Sprintf("Secondary character %q is not linked to tracked character %q.", secondaryName, parentName), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(main, secondary) {
+		return fmt.Sprintf("%q and %q already use the same name.", main, secondary), nil
+	}
+
+	rows, err := tx.Query(`
+		SELECT name, owner = $1, lower(name) IN (lower($2), lower($3))
+		FROM (
+			SELECT id AS owner, maple_character_name AS name FROM characters WHERE id <> $1
+			UNION ALL
+			SELECT character_id, maple_character_name FROM secondary_characters WHERE maple_character_name <> $3
+		) AS roster`, characterID, main, secondary)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	mainOCRName := helpers.NormalizeGPQName(main)
+	secondaryOCRName := helpers.NormalizeGPQName(secondary)
+	for rows.Next() {
+		var name string
+		var sameParent, sameName bool
+		if err := rows.Scan(&name, &sameParent, &sameName); err != nil {
+			return "", err
+		}
+		ocrName := helpers.NormalizeGPQName(name)
+		if sameName || (!sameParent && (ocrName == mainOCRName || ocrName == secondaryOCRName)) {
+			return fmt.Sprintf("Cannot swap %q and %q because they conflict with character %q.", main, secondary, name), nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+
+	if _, err := tx.Exec(`UPDATE characters SET maple_character_name = $1 WHERE id = $2`, secondary, characterID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`UPDATE secondary_characters SET maple_character_name = $1 WHERE character_id = $2 AND maple_character_name = $3`, main, characterID, secondary); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%q is now the tracked character. %q is now linked as a secondary.", secondary, main), nil
 }
 
 // loadActiveSecondaries uses the same IDs and names as the caller's active roster.
