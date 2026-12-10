@@ -65,6 +65,7 @@ var CommandHandlers = map[string]func(s *discordgo.Session, i *discordgo.Interac
 	"culvert-summary":               culvertSummary,
 	"inactive-players":              inactivePlayers,
 	"list-characters":               listCharacters,
+	"rename-character":              renameCharacter,
 	"add-secondary-character":       editSecondaryCharacter,
 	"remove-secondary-character":    editSecondaryCharacter,
 	"swap-secondary-character":      editSecondaryCharacter,

@@ -222,6 +222,15 @@ var Commands = []*discordgo.ApplicationCommand{
 		Description: "List all characters being tracked in the guild",
 	},
 	{
+		Name:        "rename-character",
+		Description: "Rename a tracked character",
+		Options: []*discordgo.ApplicationCommandOption{
+			{Required: true, Type: discordgo.ApplicationCommandOptionString, Name: "character-name", Description: "Current tracked character name", MaxLength: 255},
+			{Required: true, Type: discordgo.ApplicationCommandOptionString, Name: "new-name", Description: "New character name", MinLength: &renameMinNameLength, MaxLength: 255},
+			{Type: discordgo.ApplicationCommandOptionBoolean, Name: "skip-name-check", Description: "Skip checking the new name against MapleStory rankings"},
+		},
+	},
+	{
 		Name:        "add-secondary-character",
 		Description: "Link a secondary character to a tracked character",
 		Options: []*discordgo.ApplicationCommandOption{
