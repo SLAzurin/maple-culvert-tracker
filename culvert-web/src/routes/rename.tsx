@@ -43,17 +43,10 @@ const Rename = () => {
 		<div>
 			<h1>Rename - {characters[Number(charID)]}</h1>
 			{status !== "" && <h2>Status: {status}</h2>}
-			<input
-				value={newName}
-				placeholder="New Name"
-				onChange={(e) => {
-					setNewName(e.target.value);
-				}}
-			></input>
-			<button
-				disabled={disabled}
-				className="btn btn-primary"
-				onClick={async () => {
+			<form
+				onSubmit={async (e) => {
+					e.preventDefault();
+					if (disabled) return;
 					if (newName.length <= 2) {
 						setStatus("Error: Character Name is too short");
 						return;
@@ -74,19 +67,32 @@ const Rename = () => {
 					navigate("/");
 				}}
 			>
-				Submit
-			</button>
-			<form>
 				<input
-					id="bypass"
-					type="checkbox"
-					checked={bypassNameCheck}
-					onChange={(e) => setBypassNameCheck(e.target.checked)}
-					className="m-2"
+					value={newName}
+					placeholder="New Name"
+					onChange={(e) => {
+						setNewName(e.target.value);
+					}}
 				></input>
-				<label htmlFor="bypass">
-					Skip name verification with official rankings
-				</label>
+				<button
+					type="submit"
+					disabled={disabled}
+					className="btn btn-primary"
+				>
+					Submit
+				</button>
+				<div>
+					<input
+						id="bypass"
+						type="checkbox"
+						checked={bypassNameCheck}
+						onChange={(e) => setBypassNameCheck(e.target.checked)}
+						className="m-2"
+					></input>
+					<label htmlFor="bypass">
+						Skip name verification with official rankings
+					</label>
+				</div>
 			</form>
 		</div>
 	);

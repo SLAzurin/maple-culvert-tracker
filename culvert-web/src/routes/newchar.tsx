@@ -18,17 +18,10 @@ const NewChar = () => {
 		<div>
 			<h1>Track new character</h1>
 			{status !== "" && <h2>Status: {status}</h2>}
-			<input
-				value={characterName}
-				placeholder="Character Name"
-				onChange={(e) => {
-					setCharacterName(e.target.value);
-				}}
-			></input>
-			<button
-				disabled={disabled}
-				className="btn btn-primary"
-				onClick={async () => {
+			<form
+				onSubmit={(e) => {
+					e.preventDefault();
+					if (disabled) return;
 					if (characterName.length <= 2) {
 						setStatus("Error: Character Name is too short");
 						return;
@@ -52,19 +45,32 @@ const NewChar = () => {
 					});
 				}}
 			>
-				Submit
-			</button>
-			<form>
 				<input
-					id="bypass"
-					type="checkbox"
-					checked={bypassNameCheck}
-					onChange={(e) => setBypassNameCheck(e.target.checked)}
-					className="m-2"
+					value={characterName}
+					placeholder="Character Name"
+					onChange={(e) => {
+						setCharacterName(e.target.value);
+					}}
 				></input>
-				<label htmlFor="bypass">
-					Skip name verification with official rankings
-				</label>
+				<button
+					type="submit"
+					disabled={disabled}
+					className="btn btn-primary"
+				>
+					Submit
+				</button>
+				<div>
+					<input
+						id="bypass"
+						type="checkbox"
+						checked={bypassNameCheck}
+						onChange={(e) => setBypassNameCheck(e.target.checked)}
+						className="m-2"
+					></input>
+					<label htmlFor="bypass">
+						Skip name verification with official rankings
+					</label>
+				</div>
 			</form>
 		</div>
 	);
